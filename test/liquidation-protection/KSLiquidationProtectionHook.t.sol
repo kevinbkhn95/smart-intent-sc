@@ -463,6 +463,9 @@ contract KSLiquidationProtectionHookTest is LiquidationProtectionBase {
     hook.beforeExecution(INTENT_HASH, intentData, actionData);
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_revertsOnSecondBeforeCheckInOneTransaction() public {
     IntentData memory intentData = _intent(_oneStep(_repayStep()));
     ActionData memory actionData = _repayAction(205e6, 0, 0);
@@ -474,6 +477,9 @@ contract KSLiquidationProtectionHookTest is LiquidationProtectionBase {
     vm.stopPrank();
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_revertsAfterCheckWhenActionWasNotCalled() public {
     IntentData memory intentData = _intent(_oneStep(_repayStep()));
     ActionData memory actionData = _repayAction(205e6, 0, 0);
@@ -485,6 +491,9 @@ contract KSLiquidationProtectionHookTest is LiquidationProtectionBase {
     vm.stopPrank();
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_useCallRevertsForWrongCaller() public {
     IntentData memory intentData = _intent(_oneStep(_repayStep()));
     ActionData memory actionData = _repayAction(205e6, 0, 0);
@@ -498,6 +507,9 @@ contract KSLiquidationProtectionHookTest is LiquidationProtectionBase {
     hook.useCall(callHash);
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_useCallRevertsForWrongHash() public {
     IntentData memory intentData = _intent(_oneStep(_repayStep()));
     ActionData memory actionData = _repayAction(205e6, 0, 0);
@@ -520,6 +532,9 @@ contract KSLiquidationProtectionHookTest is LiquidationProtectionBase {
     hook.useCall(bytes32(0));
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_actionCallWithDifferentDataThanRecordedReverts() public {
     IntentData memory intentData = _intent(_oneStep(_repayStep()));
     ActionData memory actionData = _repayAction(205e6, 0, 0);
@@ -608,6 +623,9 @@ contract KSLiquidationProtectionHookTest is LiquidationProtectionBase {
     assertEq(fireCount, 3);
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_revertsWhenActionKeepsTokensBeyondTheCall() public {
     // Arrange: a donation to the action after the before-check stays there
     IntentData memory intentData = _intent(_oneStep(_repayStep()));

@@ -12,6 +12,12 @@ Unit tests (mocked Pool, no RPC):
 forge test --no-match-path '*/fork/*' --match-path 'test/liquidation-protection/*'
 ```
 
+The tests pass on forge 1.5 and on 1.8, the version CI uses. Forge 1.8 runs each top-level call of
+a test as its own transaction by default (`isolate = true`), which clears transient
+storage between calls. The hook keeps its call record in transient storage, so the few tests that
+make the router's calls one by one, and need them in one transaction, set
+`/// forge-config: default.isolate = false`.
+
 Fork tests (Base, through the live router and forwarder; needs an RPC endpoint):
 
 ```shell

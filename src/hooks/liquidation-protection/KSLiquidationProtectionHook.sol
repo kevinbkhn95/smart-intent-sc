@@ -321,7 +321,7 @@ contract KSLiquidationProtectionHook is BaseStatefulHook, IKSLiquidationProtecti
     data.hfBefore = hfBefore;
     data.restoreHF = step.restoreHF;
     data.fireLimit = step.fireLimit;
-    data.sale = _saleSnapshot(p, step, hookData, budget, aToken, msg.sender, action);
+    data.sale = _saleSnapshot(p, step, hookData, budget, msg.sender, action);
     beforeExecutionData = abi.encode(data);
   }
 
@@ -330,7 +330,6 @@ contract KSLiquidationProtectionHook is BaseStatefulHook, IKSLiquidationProtecti
     ProtectionStep memory step,
     LiquidationProtectionHookData memory hookData,
     uint256 budget,
-    address aToken,
     address router,
     address action
   ) internal view returns (SaleData memory) {

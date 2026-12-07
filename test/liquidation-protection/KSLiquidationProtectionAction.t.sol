@@ -37,6 +37,9 @@ contract KSLiquidationProtectionActionTest is LiquidationProtectionBase {
     action.repay(address(usdc), actionData.erc20Amounts[0], 2, user);
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_repayRefundsRemainderWhenDebtShrank() public {
     // Arrange: debt 100 while the router pulled 150; the Pool takes 100 and 50 goes back to the user.
     // The whole debt is gone, so the after-check would revert; this checks the action alone.
@@ -57,6 +60,9 @@ contract KSLiquidationProtectionActionTest is LiquidationProtectionBase {
     assertEq(usdc.balanceOf(address(action)), 0, 'action keeps nothing');
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_repayKeepsTokensThatWereAlreadyInTheAction() public {
     // Arrange: 7 USDC sit in the action before the rescue; they are not the user's to take back
     usdc.mint(address(action), 7e6);
@@ -107,6 +113,9 @@ contract KSLiquidationProtectionActionTest is LiquidationProtectionBase {
     action.supply(address(usdc), 100e6, user);
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_repayWithVariableRateOnlyAfterHookAuthorization() public {
     // Arrange: the hook authorizes the call; the action then refuses a non-variable rate mode
     ActionData memory actionData =

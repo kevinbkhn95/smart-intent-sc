@@ -671,6 +671,9 @@ contract KSLiquidationProtectionSaleTest is LiquidationProtectionBase {
     _runRescue(intentData, _sale(0.2e18, 0, 0));
   }
 
+  // One transaction: the hook's call record is transient, and forge 1.8 runs each top-level call
+  // as its own transaction by default
+  /// forge-config: default.isolate = false
   function test_revertsOnSecondSaleBeforeCheckInOneTransaction() public {
     IntentData memory intentData = _saleIntent(_saleStep(aOther, 0, 0), _budgets(FULL_BUDGET), 0);
     ActionData memory actionData = _sale(TAKE, 0, 0);
