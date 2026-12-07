@@ -15,13 +15,13 @@ forge test --no-match-path '*/fork/*' --match-path 'test/liquidation-protection/
 Fork tests (Base, through the live router and forwarder; needs an RPC endpoint):
 
 ```shell
-BASE_NODE_URL=<base rpc url> forge test --match-path 'test/liquidation-protection/fork/*'
+RPC_8453=<base rpc url> forge test --match-path 'test/liquidation-protection/fork/*'
 ```
 
 Coverage of the new contracts (the `--ir-minimum` flag avoids stack-too-deep under coverage):
 
 ```shell
-BASE_NODE_URL=<base rpc url> forge coverage --ir-minimum --match-path 'test/liquidation-protection/*'
+RPC_8453=<base rpc url> forge coverage --ir-minimum --match-path 'test/liquidation-protection/*'
 ```
 
 Anvil (fork of Base at block 65521869, deploys through `script/DeployLiquidationProtection.s.sol`,

@@ -12,7 +12,7 @@ import {
   FLASH_SOURCE_MORPHO_BLUE,
   IFlashLoanAdapter
 } from '../interfaces/zap/IFlashLoanAdapter.sol';
-import {toBoolAddress} from '../types/BoolAddress.sol';
+import {BoolAddress, toBoolAddress} from '../types/BoolAddress.sol';
 
 import {TokenHelper} from 'ks-common-sc/src/libraries/token/TokenHelper.sol';
 
@@ -211,7 +211,7 @@ contract KSLiquidationProtectionAction is IKSLiquidationProtectionAction, Reentr
       return abi.encode(MORPHO, toBoolAddress(true, p.collateral), p.flashAmount);
     }
     uint256[] memory tokenInfos = new uint256[](1);
-    tokenInfos[0] = uint256(toBoolAddress(true, p.collateral));
+    tokenInfos[0] = BoolAddress.unwrap(toBoolAddress(true, p.collateral));
     uint256[] memory amounts = new uint256[](1);
     amounts[0] = p.flashAmount;
     return abi.encode(address(POOL), tokenInfos, amounts);

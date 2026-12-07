@@ -99,7 +99,7 @@ abstract contract BaseForkBase is Test {
   KSSmartIntentHasher internal hasher;
 
   function setUp() public virtual {
-    vm.createSelectFork('base', FORK_BLOCK);
+    vm.createSelectFork('base_mainnet', FORK_BLOCK);
     (alice, aliceKey) = makeAddrAndKey('alice');
     (operator, operatorKey) = makeAddrAndKey('operator');
     (guardian, guardianKey) = makeAddrAndKey('guardian');

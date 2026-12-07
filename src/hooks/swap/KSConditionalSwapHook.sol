@@ -2,76 +2,87 @@
 pragma solidity ^0.8.0;
 
 import {IKSSmartIntentHook} from '../../interfaces/hooks/IKSSmartIntentHook.sol';
-import {BaseStatefulHook} from '../base/BaseStatefulHook.sol';
-import {TokenHelper} from 'ks-common-sc/src/libraries/token/TokenHelper.sol';
-
 import {ActionData} from '../../types/ActionData.sol';
 import {IntentData} from '../../types/IntentData.sol';
+import {OracleConfig, OracleLib} from '../../types/OracleConfig.sol';
+import {PackedU128, PackedU128Library} from '../../types/PackedU128.sol';
+import {BaseStatefulHook} from '../base/BaseStatefulHook.sol';
+import {CalldataDecoder} from 'ks-common-sc/src/libraries/calldata/CalldataDecoder.sol';
+import {TokenHelper} from 'ks-common-sc/src/libraries/token/TokenHelper.sol';
+import {MerkleProof} from 'openzeppelin-contracts/contracts/utils/cryptography/MerkleProof.sol';
+import {Math} from 'openzeppelin-contracts/contracts/utils/math/Math.sol';
 
 contract KSConditionalSwapHook is BaseStatefulHook {
   using TokenHelper for address;
+  using CalldataDecoder for bytes;
 
-  error InvalidTokenIn(address tokenIn, address actualTokenIn);
-  error AmountInMismatch(uint256 amountIn, uint256 actualAmountIn);
-  error InvalidSwap();
+  error InvalidProof();
+  error InvalidSwapTime(uint256 timestamp, uint128 minTime, uint128 maxTime);
+  error InvalidSwapAmountIn(uint256 amountIn, uint128 minAmountIn, uint128 maxAmountIn);
+  error InvalidSwapFee(
+    uint256 srcFeePercent, uint256 dstFeePercent, uint128 maxSrcFee, uint128 maxDstFee
+  );
+  error InvalidSwapPrice(uint256 price, uint256 minPrice, uint256 maxPrice);
+  error InvalidConditionId();
+  error SwapLimitExceeded(uint256 conditionId, uint8 swapLimit);
 
-  uint256 public constant DENOMINATOR = 1e18;
-  uint256 public constant PRECISION = 1_000_000;
+  /// @notice Fee-rate denominator (1e6 = 100%)
+  uint256 public constant FEE_DENOMINATOR = 1_000_000;
 
   /**
    * @notice Data structure for conditional swap
-   * @param swapConditions The swap conditions, a swap will be executed if one of the conditions is met
-   * @param srcTokens The source tokens
-   * @param dstTokens The destination tokens
+   * @param root The merkle root committing to the allowed swap leaves, where each leaf is
+   *        keccak256(abi.encode(conditionId, tokenIn, tokenOut, condition))
    * @param recipient The recipient of the destination token
    */
   struct SwapHookData {
-    SwapCondition[][] swapConditions;
-    address[] srcTokens;
-    address[] dstTokens;
+    bytes32 root;
     address recipient;
   }
 
   /**
-   * @notice The limit of swap executions that can be performed for a swap info
-   * @param swapLimit The maximum number of times the swap can be executed
+   * @notice The conditions a swap must satisfy to be executable against a committed leaf
+   * @param swapLimit The maximum number of times the swap can be executed. Zero means unlimited,
+   *        in which case no execution count is tracked
    * @param timeLimits The limits of the swap time (minTime 128bits, maxTime 128bits)
    * @param amountInLimits The limits of the swap amount (minAmountIn 128bits, maxAmountIn 128bits)
    * @param maxFees The max fees (srcFee 128bits, dstFee 128bits)
-   * @param priceLimits The limits of price (tokenOut/tokenIn denominated by 1e18) (minPrice 128bits, maxPrice 128bits)
+   * @param minPrice The min realized price (raw tokenOut per raw tokenIn, scaled by 1e36)
+   * @param maxPrice The max realized price (raw tokenOut per raw tokenIn, scaled by 1e36)
+   * @param oracle The oracle config, where oracleIn/oracleOut are price edges and an empty edge
+   *        is identity price 1, carrying market-price bands and staleness/slippage params
    */
   struct SwapCondition {
     uint8 swapLimit;
-    uint256 timeLimits;
-    uint256 amountInLimits;
-    uint256 maxFees;
-    uint256 priceLimits;
+    PackedU128 timeLimits;
+    PackedU128 amountInLimits;
+    PackedU128 maxFees;
+    uint256 minPrice;
+    uint256 maxPrice;
+    OracleConfig oracle;
   }
 
   struct SwapValidationData {
-    SwapCondition[] swapConditions;
+    SwapCondition swapCondition;
     bytes32 intentHash;
-    uint256 intentIndex;
+    uint256 conditionId;
     address tokenIn;
     address tokenOut;
     uint256 amountIn;
-    uint256 recipientBalanceBefore;
-    uint256 swapperBalanceBefore;
-    uint256 srcFeePercent;
-    uint256 dstFeePercent;
+    uint256 routerBalanceBefore;
+    uint256 srcFeeRate;
+    uint256 dstFeeRate;
     address recipient;
   }
 
   /**
    * @notice Tracks swap execution counts for each condition to enforce swap limits
-   * @dev Maps intentHash -> intentIndex -> packedIndexes -> packedCounts
-   *      Each uint256 stores up to 32 uint8 swap counts (8 bits each), indexed by swapIndexes / 32
-   *      Individual counts are extracted using bit shifts based on swapIndexes % 32
+   * @dev Maps intentHash -> packedConditionIds -> packedCounts
+   *      Each uint256 stores up to 32 uint8 swap counts (8 bits each), indexed by conditionId / 32
+   *      Individual counts are extracted using bit shifts based on conditionId % 32
    */
-  mapping(
-    bytes32 intentHash
-      => mapping(uint256 intentIndex => mapping(uint256 swapIndexes => uint256 swapCount))
-  ) public swapRecord;
+  mapping(bytes32 intentHash => mapping(uint256 packedConditionIds => uint256 swapCount)) public
+    swapRecord;
 
   constructor(address[] memory initialRouters) BaseStatefulHook(initialRouters) {}
 
@@ -88,40 +99,42 @@ contract KSConditionalSwapHook is BaseStatefulHook {
     ActionData calldata actionData
   )
     external
+    view
     override
     onlyWhitelistedRouter
     checkTokenLengths(actionData)
     returns (uint256[] memory fees, bytes memory beforeExecutionData)
   {
     SwapHookData calldata swapHookData = _decodeHookData(intentData.coreData.hookIntentData);
-    (uint256 index, uint256 intentSrcFee, uint256 intentDstFee) =
-      _decodeAndValidateHookActionData(actionData.hookActionData, swapHookData);
+    (
+      bytes32[] calldata proof,
+      SwapCondition calldata condition,
+      uint256 conditionId,
+      address tokenOut,
+      uint256 intentSrcFeeRate,
+      uint256 intentDstFeeRate
+    ) = _decodeHookActionData(actionData.hookActionData);
 
     address tokenIn = intentData.tokenData.erc20Data[actionData.erc20Ids[0]].token;
-    address tokenOut = swapHookData.dstTokens[index];
+
+    bytes32 leaf = keccak256(abi.encode(conditionId, tokenIn, tokenOut, condition));
+    require(MerkleProof.verifyCalldata(proof, swapHookData.root, leaf), InvalidProof());
+
     uint256 amountIn = actionData.erc20Amounts[0];
 
-    require(
-      tokenIn == swapHookData.srcTokens[index],
-      InvalidTokenIn(tokenIn, swapHookData.srcTokens[index])
-    );
-
     fees = new uint256[](1);
-    fees[0] = (amountIn * intentSrcFee) / PRECISION;
+    fees[0] = (amountIn * intentSrcFeeRate) / FEE_DENOMINATOR;
     beforeExecutionData = abi.encode(
       SwapValidationData({
-        swapConditions: swapHookData.swapConditions[index],
+        swapCondition: condition,
         intentHash: intentHash,
-        intentIndex: index,
+        conditionId: conditionId,
         tokenIn: tokenIn,
         tokenOut: tokenOut,
         amountIn: amountIn,
-        srcFeePercent: intentSrcFee,
-        dstFeePercent: intentDstFee,
-        recipientBalanceBefore: _getRecipientBalance(
-          tokenOut, swapHookData.recipient, intentDstFee
-        ), // if dstFee is 0, transfer directly to the recipient
-        swapperBalanceBefore: tokenIn.balanceOf(intentData.coreData.mainAddress),
+        routerBalanceBefore: tokenOut.balanceOf(msg.sender),
+        srcFeeRate: intentSrcFeeRate,
+        dstFeeRate: intentDstFeeRate,
         recipient: swapHookData.recipient
       })
     );
@@ -132,7 +145,7 @@ contract KSConditionalSwapHook is BaseStatefulHook {
   /// @inheritdoc IKSSmartIntentHook
   function afterExecution(
     bytes32,
-    IntentData calldata intentData,
+    IntentData calldata,
     bytes calldata beforeExecutionData,
     bytes calldata
   )
@@ -151,37 +164,32 @@ contract KSConditionalSwapHook is BaseStatefulHook {
     address tokenOut = validationData.tokenOut;
     uint256 amountIn = validationData.amountIn;
 
-    uint256 swappedAmount =
-      validationData.swapperBalanceBefore - tokenIn.balanceOf(intentData.coreData.mainAddress);
-    require(swappedAmount <= amountIn, AmountInMismatch(amountIn, swappedAmount));
+    uint256 amountOut = tokenOut.balanceOf(msg.sender) - validationData.routerBalanceBefore;
+    uint256 dstFee = (amountOut * validationData.dstFeeRate) / FEE_DENOMINATOR;
+    uint256 netAmountOut = amountOut - dstFee;
 
-    uint256 amountOut = _getRecipientBalance(
-      tokenOut, validationData.recipient, validationData.dstFeePercent
-    ) - validationData.recipientBalanceBefore;
-
-    uint256 price = (amountOut * DENOMINATOR) / amountIn;
+    uint256 netExecutionPrice = Math.mulDiv(netAmountOut, OracleLib.PRICE_SCALE, amountIn);
 
     _validateSwapCondition(
-      validationData.swapConditions,
-      swapRecord[validationData.intentHash][validationData.intentIndex],
-      price,
+      validationData.swapCondition,
+      swapRecord[validationData.intentHash],
+      validationData.conditionId,
+      netExecutionPrice,
       amountIn,
-      validationData.srcFeePercent,
-      validationData.dstFeePercent
+      validationData.srcFeeRate,
+      validationData.dstFeeRate,
+      tokenIn,
+      tokenOut
     );
-
-    if (validationData.dstFeePercent == 0) {
-      return (tokens, fees, amounts, recipient);
-    }
 
     tokens = new address[](1);
     tokens[0] = tokenOut;
 
     fees = new uint256[](1);
-    fees[0] = (amountOut * validationData.dstFeePercent) / PRECISION;
+    fees[0] = dstFee;
 
     amounts = new uint256[](1);
-    amounts[0] = amountOut - fees[0];
+    amounts[0] = netAmountOut;
 
     recipient = validationData.recipient;
 
@@ -191,141 +199,132 @@ contract KSConditionalSwapHook is BaseStatefulHook {
   /**
    * @notice Gets the number of times a specific swap condition has been executed
    * @param intentHash The hash of the intent
-   * @param intentIndex The index of the specific intent
-   * @param conditionIndex The index of the swap condition to check
+   * @param conditionId The id of the swap condition to check
    * @return The number of times this condition has been executed
    */
-  function getSwapExecutionCount(bytes32 intentHash, uint256 intentIndex, uint256 conditionIndex)
+  function getSwapExecutionCount(bytes32 intentHash, uint256 conditionId)
     public
     view
     returns (uint256)
   {
-    uint256 packedValue = swapRecord[intentHash][intentIndex][conditionIndex / 32];
-    uint256 bytePosition = conditionIndex % 32;
+    uint256 packedValue = swapRecord[intentHash][conditionId / 32];
+    uint256 bytePosition = conditionId % 32;
 
     return uint8(packedValue >> (bytePosition * 8));
   }
 
   function _validateSwapCondition(
-    SwapCondition[] calldata swapCondition,
-    mapping(uint256 swapIndexes => uint256 swapCounts) storage record,
+    SwapCondition calldata condition,
+    mapping(uint256 packedConditionIds => uint256 swapCounts) storage record,
+    uint256 conditionId,
     uint256 price,
     uint256 amountIn,
     uint256 srcFeePercent,
-    uint256 dstFeePercent
+    uint256 dstFeePercent,
+    address tokenIn,
+    address tokenOut
   ) internal {
-    for (uint256 i; i < swapCondition.length; ++i) {
-      SwapCondition calldata condition = swapCondition[i];
-
-      if (
-        block.timestamp < condition.timeLimits >> 128
-          || block.timestamp > uint128(condition.timeLimits)
-      ) {
-        continue;
-      }
-
-      if (
-        amountIn < condition.amountInLimits >> 128 || amountIn > uint128(condition.amountInLimits)
-      ) {
-        continue;
-      }
-
-      if (srcFeePercent > condition.maxFees >> 128 || dstFeePercent > uint128(condition.maxFees)) {
-        continue;
-      }
-
-      if (price < condition.priceLimits >> 128 || price > uint128(condition.priceLimits)) {
-        continue;
-      }
-
-      if (!_increaseByOne(record, uint8(i), condition.swapLimit)) {
-        continue;
-      }
-      return;
+    (uint128 minTime, uint128 maxTime) = condition.timeLimits.unpack();
+    if (block.timestamp < minTime || block.timestamp > maxTime) {
+      revert InvalidSwapTime(block.timestamp, minTime, maxTime);
     }
 
-    revert InvalidSwap();
+    (uint128 minAmountIn, uint128 maxAmountIn) = condition.amountInLimits.unpack();
+    if (amountIn < minAmountIn || amountIn > maxAmountIn) {
+      revert InvalidSwapAmountIn(amountIn, minAmountIn, maxAmountIn);
+    }
+
+    (uint128 maxSrcFee, uint128 maxDstFee) = condition.maxFees.unpack();
+    if (srcFeePercent > maxSrcFee || dstFeePercent > maxDstFee) {
+      revert InvalidSwapFee(srcFeePercent, dstFeePercent, maxSrcFee, maxDstFee);
+    }
+
+    if (price < condition.minPrice || price > condition.maxPrice) {
+      revert InvalidSwapPrice(price, condition.minPrice, condition.maxPrice);
+    }
+    if (condition.oracle.hasOracle()) {
+      OracleLib.validate(condition.oracle, tokenIn, tokenOut, price);
+    }
+
+    if (condition.swapLimit != 0) {
+      _increaseByOne(record, conditionId, condition.swapLimit);
+    }
   }
 
   /**
-   * @notice Increments swap count for a specific condition index
-   * @dev Uses bit manipulation to efficiently store counts in packed format
+   * @notice Increments swap count for a specific condition
+   * @dev Uses bit manipulation to efficiently store counts in packed format.
+   *      Each uint256 slot holds 32 uint8 counters; the slot is selected by conditionId/32
+   *      and the byte position within that slot by conditionId%32.
    * @param record Storage mapping containing packed swap counts
-   * @param index The condition index to increment
-   * @param limit Maximum allowed swaps for this condition
-   * @return success True if increment was successful (within limit), false otherwise
+   * @param conditionId The id of the condition whose count is incremented
+   * @param limit Maximum allowed swaps for this condition. Callers must skip this function when the
+   *        limit is zero (unlimited), otherwise the first execution reverts SwapLimitExceeded.
    */
   function _increaseByOne(
-    mapping(uint256 packedIndexes => uint256 packedValues) storage record,
-    uint8 index,
+    mapping(uint256 packedConditionIds => uint256 packedValues) storage record,
+    uint256 conditionId,
     uint8 limit
-  ) internal returns (bool) {
-    uint256 packedValue = record[index / 32];
-    uint256 bytePosition = index % 32;
+  ) internal {
+    require(conditionId <= type(uint8).max, InvalidConditionId());
+    uint256 slotKey = conditionId / 32;
+    uint256 shift = (conditionId % 32) * 8;
+    uint256 packedValue = record[slotKey];
 
-    uint8 swapCount = uint8(packedValue >> (bytePosition * 8)) + 1;
+    uint256 swapCount = uint8(packedValue >> shift) + 1;
 
     if (swapCount > limit) {
-      return false;
+      revert SwapLimitExceeded(conditionId, limit);
     }
 
-    packedValue += 1 << (bytePosition * 8);
-
-    record[index / 32] = packedValue;
-
-    return true;
+    record[slotKey] = packedValue + (1 << shift);
   }
 
-  function _getRecipientBalance(address tokenOut, address recipient, uint256 feePercent)
-    internal
-    view
-    returns (uint256)
-  {
-    if (feePercent != 0) {
-      return tokenOut.balanceOf(msg.sender);
-    }
-    return tokenOut.balanceOf(recipient);
-  }
-
-  // @dev: equivalent to abi.decode(data, (SwapCondition))
-  function _decodeSwapCondition(bytes calldata data)
-    internal
-    pure
-    returns (SwapCondition calldata swapCondition)
-  {
-    assembly ('memory-safe') {
-      swapCondition := data.offset
-    }
-  }
-
-  // @dev: equivalent to abi.decode(data, (SwapHookData))
+  // @dev: equivalent to abi.decode(data, (SwapHookData)), SwapHookData is a static struct
+  //       so its head is encoded in place.
   function _decodeHookData(bytes calldata data)
     internal
     pure
     returns (SwapHookData calldata hookData)
   {
     assembly ('memory-safe') {
-      hookData := add(data.offset, calldataload(data.offset))
+      hookData := data.offset
     }
   }
 
-  // @dev: equivalent to abi.decode(data, (uint256, uint256, uint256, uint256))
-  function _decodeAndValidateHookActionData(bytes calldata data, SwapHookData calldata swapHookData)
+  // @dev: equivalent to abi.decode(data, (bytes32[], uint256, address, uint256, SwapCondition)).
+  //       SwapCondition is dynamic (it carries OracleConfig), so its head slot holds an offset.
+  function _decodeHookActionData(bytes calldata data)
     internal
-    view
-    returns (uint256 index, uint256 intentSrcFee, uint256 intentDstFee)
+    pure
+    returns (
+      bytes32[] calldata proof,
+      SwapCondition calldata condition,
+      uint256 conditionId,
+      address tokenOut,
+      uint256 intentSrcFee,
+      uint256 intentDstFee
+    )
   {
-    uint256 packedFees;
+    PackedU128 packedFees;
     assembly ('memory-safe') {
-      index := calldataload(data.offset)
-      packedFees := calldataload(add(data.offset, 0x20))
+      conditionId := calldataload(add(data.offset, 0x20))
+      tokenOut := calldataload(add(data.offset, 0x40))
+      packedFees := calldataload(add(data.offset, 0x60))
+      condition := add(data.offset, calldataload(add(data.offset, 0x80)))
     }
 
-    intentSrcFee = packedFees >> 128;
-    intentDstFee = uint128(packedFees);
+    (uint256 length, uint256 offset) = data.decodeLengthOffset(0);
+    assembly ('memory-safe') {
+      proof.length := length
+      proof.offset := offset
+    }
+
+    (intentSrcFee, intentDstFee) = packedFees.unpack();
   }
 
-  // @dev: equivalent to abi.decode(data, (SwapValidationData))
+  // @dev: equivalent to abi.decode(data, (SwapValidationData)), SwapValidationData is a dynamic
+  //       struct (it carries SwapCondition), so the encoding starts with an offset.
   function _decodeBeforeExecutionData(bytes calldata data)
     internal
     pure
